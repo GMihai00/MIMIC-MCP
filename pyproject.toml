@@ -17,12 +17,28 @@ dependencies = [
     "PyJWT[crypto]>=2.10.1,<3",
     "python-dotenv>=1.2.1,<2",
 ]
+keywords = ["mcp", "mimic", "medical", "benchmarking"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence in Medicine",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 
 [project.scripts]
 mimic-mcp = "mimic_mcp.server:main"
 mimic-mcp-prepare = "mimic_mcp.database.local_data:main"
 mimic-mcp-prepare-note = "mimic_mcp.database.radiology:main"
 mimic-mcp-prepare-ed = "mimic_mcp.database.ed:main"
+
+[project.urls]
+Homepage = "https://github.com/GMihai00/MIMIC-MCP"
+Repository = "https://github.com/GMihai00/MIMIC-MCP"
+Issues = "https://github.com/GMihai00/MIMIC-MCP/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
