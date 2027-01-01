@@ -10,15 +10,19 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 from mimic_mcp.benchmark.contracts import CaseScope
-from mimic_mcp.benchmark.tools import BenchmarkPolicy, CaseRegistry
 from mimic_mcp.database.radiology import RadiologyClient, prepare_radiology
 
 
 from mimic_mcp import server
 SCOPE = CaseScope(
-    case_id="test:1:10:6", cohort_version="test", subject_id=1, hadm_id=10,
+    subject_id=1, hadm_id=10,
     admittime=datetime(2150, 1, 1), cutoff_hours=6, cutoff_time=datetime(2150, 1, 1, 6),
 )
+
+
+def fixed_scope(case):
+    """Serve one fixed case scope instead of building it from the authorized admission."""
+    return lambda admission: case
 
 
 def write_notes(note):
@@ -48,7 +52,7 @@ class RadiologyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "--local-note-path"):
             RadiologyClient(None)
         with self.assertLogs("mimic_mcp.availability", level="WARNING") as logs:
-            instance = server.create_server(BenchmarkPolicy(SCOPE))
+            instance = server.create_server(scope_resolver=fixed_scope(SCOPE))
         async with Client(instance) as session:
             self.assertNotIn("get_patient_radiology_reports", {tool.name for tool in await session.list_tools()})
         self.assertTrue(any("MIMIC-IV-Note" in line for line in logs.output))
@@ -68,7 +72,7 @@ class RadiologyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frame.iloc[0]["text"], 'Synthetic finding,\nwith "quoted" text.')
         narrower = client.get_reports(1, 10, "2150-01-01 02:00:00", "2150-01-01 05:00:00", limit=1)
         self.assertEqual(list(narrower["note_id"]), ["1-AR-2"])
-        async with Client(server.create_server(BenchmarkPolicy(SCOPE), local_note_path=self.note)) as session:
+        async with Client(server.create_server(scope_resolver=fixed_scope(SCOPE), local_note_path=self.note)) as session:
             response = await session.call_tool("get_patient_radiology_reports", {"subject_id": 1, "hadm_id": 10})
         self.assertEqual([row["note_id"] for row in response.data["rows"]], list(frame["note_id"]))
         self.assertNotIn("subject_id", response.data["rows"][0])
@@ -76,18 +80,15 @@ class RadiologyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("storetime", response.data["rows"][0])
         self.assertIn("text", response.data["rows"][0])
 
-    async def test_registry_isolation_and_bad_limits_do_not_poison_valid_retrieval(self):
-        registry = CaseRegistry([SCOPE])
-        headers = {"x-benchmark-case-id": SCOPE.case_id, "x-benchmark-run-id": "attempt"}
-        with patch("fastmcp.server.dependencies.get_http_headers", return_value=headers):
-            async with Client(server.create_server(case_registry=registry, local_note_path=self.note)) as session:
-                with self.assertRaises(ToolError):
-                    await session.call_tool("get_patient_radiology_reports", {"subject_id": 1, "hadm_id": 10, "limit": 101})
-                response = await session.call_tool("get_patient_radiology_reports", {"subject_id": 1, "hadm_id": 10})
-                self.assertEqual(response.data["row_count"], 3)
-                with self.assertRaisesRegex(ToolError, "outside the benchmark scope"):
-                    await session.call_tool("get_patient_radiology_reports", {"subject_id": 1, "hadm_id": 11})
-        traces = registry.close("attempt")
+    async def test_bad_limits_do_not_poison_valid_retrieval(self):
+        traces = []
+        async with Client(server.create_server(scope_resolver=fixed_scope(SCOPE), trace_sink=traces.append, local_note_path=self.note)) as session:
+            with self.assertRaises(ToolError):
+                await session.call_tool("get_patient_radiology_reports", {"subject_id": 1, "hadm_id": 10, "limit": 101})
+            response = await session.call_tool("get_patient_radiology_reports", {"subject_id": 1, "hadm_id": 10})
+            self.assertEqual(response.data["row_count"], 3)
+            with self.assertRaisesRegex(ToolError, "outside the benchmark scope"):
+                await session.call_tool("get_patient_radiology_reports", {"subject_id": 1, "hadm_id": 11})
         self.assertEqual([trace.status for trace in traces], ["ok", "error"])
         self.assertEqual(traces[0].resource, "radiology")
 
@@ -97,7 +98,7 @@ class RadiologyTests(unittest.IsolatedAsyncioTestCase):
             (SCOPE, {"subject_id": 1, "hadm_id": 10, "end_time": "2150-01-01 07:00:00"}),
         ):
             with patch.object(RadiologyClient, "get_reports", autospec=True) as query:
-                async with Client(server.create_server(BenchmarkPolicy(scope), local_note_path=self.note)) as session:
+                async with Client(server.create_server(scope_resolver=fixed_scope(scope), local_note_path=self.note)) as session:
                     with self.assertRaises(ToolError):
                         await session.call_tool("get_patient_radiology_reports", arguments)
             query.assert_not_called()

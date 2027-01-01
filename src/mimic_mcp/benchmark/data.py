@@ -184,6 +184,9 @@ def query_observations(
         parameters["available_time"] = datetime.fromisoformat(arguments["available_time"])
     if method in ("get_abnormal_lab_results", "get_lab_results"):
         abnormal_filter = "AND e.flag IS NOT NULL" if method == "get_abnormal_lab_results" else ""
+        encounter_start = f"e.charttime >= {encounter_start_sql('a')}"
+        if scope.cutoff_time is None:
+            encounter_start = f"(e.hadm_id IS NOT NULL OR {encounter_start})"
         sql = f"""
 SELECT e.subject_id, e.hadm_id, e.hadm_id AS source_hadm_id, e.labevent_id, e.itemid,
        d.label, d.fluid, d.category, e.charttime, e.storetime,
@@ -194,7 +197,7 @@ JOIN `{HOSP}.admissions` a ON e.subject_id = a.subject_id
 LEFT JOIN `{HOSP}.d_labitems` d ON e.itemid = d.itemid
 WHERE a.subject_id = @subject_id AND a.hadm_id = @hadm_id
   AND {LAB_ADMISSION_SQL}
-  AND e.charttime >= {encounter_start_sql("a")}
+  AND {encounter_start}
   AND e.charttime BETWEEN @start_time AND @end_time
   AND e.storetime <= @{availability_parameter}
   {abnormal_filter}

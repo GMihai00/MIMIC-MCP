@@ -12,7 +12,6 @@ from mimic_mcp.benchmark.contracts import (
 def scope(**updates):
     return CaseScope(
         **{
-            "case_id": "pilot:1:10:6", "cohort_version": "pilot",
             "subject_id": 1, "hadm_id": 10,
             "admittime": datetime(2150, 1, 1),
             "cutoff_hours": 6, "cutoff_time": datetime(2150, 1, 1, 6),

@@ -14,12 +14,12 @@ from fastmcp.exceptions import ToolError
 import numpy as np
 import pandas
 
-from mimic_mcp.benchmark.contracts import CASE_HEADER, RUN_HEADER, CaseScope, ToolTrace
-from mimic_mcp.benchmark.tools import BenchmarkPolicy, CaseRegistry, FIELDS, JsonlTrace, LeakageError
+from mimic_mcp.benchmark.contracts import CaseScope, ToolTrace
+from mimic_mcp.benchmark.tools import BenchmarkPolicy, FIELDS, JsonlTrace, LeakageError
 
 
 SCOPE = CaseScope(
-    case_id="pilot:1:10:6", cohort_version="pilot", subject_id=1, hadm_id=10,
+    subject_id=1, hadm_id=10,
     admittime=datetime(2150, 1, 1), cutoff_hours=6,
     cutoff_time=datetime(2150, 1, 1, 6),
 )
@@ -103,9 +103,10 @@ class WrapperTests(unittest.TestCase):
                 )
             self.assertEqual(calls, [])
         query, calls = query_stub(row)
-        with self.assertRaisesRegex(LeakageError, "not enabled"):
-            wrap(BenchmarkPolicy(SCOPE), "get_admission_history", query)(1, 10)
-        self.assertEqual(calls, [])
+        wrap(BenchmarkPolicy(SCOPE), "get_admission_history", query)(1, 10)
+        self.assertEqual(
+            calls[0][2:4], (datetime.min.isoformat(sep=" "), SCOPE.admittime.isoformat(sep=" ")),
+        )
 
     def test_omitted_dates_are_filled_using_existing_parameters(self):
         query, calls = query_stub(frame())
@@ -249,7 +250,9 @@ class WrapperTests(unittest.TestCase):
             path = Path(directory) / "trace.jsonl"
             query, _ = query_stub(frame())
             wrap(BenchmarkPolicy(SCOPE, JsonlTrace(path)), "get_vital_signs", query)(1, 10)
-            self.assertEqual(ToolTrace.model_validate_json(path.read_text()).returned_rows, 1)
+            trace = ToolTrace.model_validate_json(path.read_text())
+            self.assertEqual(trace.returned_rows, 1)
+            self.assertEqual((trace.subject_id, trace.hadm_id, trace.cutoff_hours), (1, 10, 6))
             with self.assertRaises(FileExistsError):
                 JsonlTrace(path)
         policy = BenchmarkPolicy(SCOPE, Mock(side_effect=OSError("disk full")))

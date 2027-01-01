@@ -1,12 +1,13 @@
 import logging
 import json
 import math
+from contextlib import ExitStack
 from contextvars import ContextVar
 from datetime import datetime
-from functools import wraps
+from functools import cache, wraps
 from inspect import signature
 from pathlib import Path
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Callable, Optional, TYPE_CHECKING
 
 import numpy as np
 import duckdb
@@ -15,8 +16,16 @@ from fastmcp import FastMCP
 import pandas
 from pydantic import Field
 
+from .benchmark.access import AdmissionAccessPolicy, AuthorizedAdmission, JwtAccessPolicy
+from .benchmark.contracts import CaseScope, validate_cutoff_hours
+
+if TYPE_CHECKING:
+    from .database.local_data import LocalQueryClient
+
+ScopeResolver = Callable[[AuthorizedAdmission], CaseScope]
+
 _tools = []
-_benchmark_policy: ContextVar[Any] = ContextVar("mimiciv_benchmark_policy", default=None)
+_request_policy: ContextVar[Any] = ContextVar("mimiciv_request_policy", default=None)
 _note_path: ContextVar[Path | None] = ContextVar("mimiciv_note_path", default=None)
 _ed_path: ContextVar[Path | None] = ContextVar("mimiciv_ed_path", default=None)
 
@@ -50,7 +59,6 @@ STAY_SECTIONS = {
     "medication_administration": "get_patient_medication_administration_history",
     "icu_stay_summary": "get_patient_icu_stay_summary",
 }
-STAY_RESOURCES = frozenset(BENCHMARK_TOOLS[name][1] for name in STAY_SECTIONS.values())
 ResultLimit = Annotated[int, Field(strict=True, ge=1, le=500)]
 PageOffset = Annotated[int, Field(strict=True, ge=0, le=2147483647)]
 MeasurementId = Annotated[int, Field(strict=True, gt=0, le=2147483647)]
@@ -76,16 +84,17 @@ def _retrieve_data(function_name, *args):
     from .database import gcloud_data
     from .benchmark.data import query_observations
 
-    context = _benchmark_policy.get()
+    context = _request_policy.get()
     if context is None:
         raise ValueError("Clinical retrieval requires a benchmark case scope")
-    policy, tool_name = context
+    get_policy, tool_name = context
     methods = (
         dict(BENCHMARK_TOOLS[name] for name in STAY_SECTIONS.values())
         if tool_name == STAY_TOOL else dict([BENCHMARK_TOOLS[tool_name]])
     )
     if function_name not in methods:
         raise ValueError("Database method does not match the registered benchmark tool")
+    policy = get_policy()
 
     def query(subject_id, hadm_id, start_time=None, end_time=None):
         if function_name == "get_preliminary_admission_diagnosis":
@@ -258,10 +267,10 @@ def _paged_retrieve(
     method, subject_id, hadm_id, start_time=None, end_time=None, *, limit=25, offset=0,
     itemid=None, stay_id=None, window_start_time=None, window_end_time=None, text_offset=0,
 ):
-    context = _benchmark_policy.get()
+    context = _request_policy.get()
     if context is None:
         raise ValueError("Paged clinical retrieval requires a benchmark case scope")
-    policy, tool_name = context
+    get_policy, tool_name = context
     expected, resource = BENCHMARK_TOOLS[tool_name]
     if method != expected:
         raise ValueError("Database method does not match the registered benchmark tool")
@@ -275,7 +284,10 @@ def _paged_retrieve(
     }.get(method)
     if itemid is not None and allowed_items is not None and itemid not in allowed_items:
         raise ValueError("Requested itemid is outside this tool's curated measurement allowlist")
-    available_time = end_time or policy.scope.cutoff_time.isoformat(sep=" ")
+    policy = get_policy()
+    cutoff = policy.scope.cutoff_time
+    available_time = end_time or (cutoff.isoformat(sep=" ") if cutoff is not None else None)
+    query_available_time = available_time or datetime.max.isoformat(sep=" ")
 
     def query(subject_id, hadm_id, start_time=None, end_time=None, limit=25, offset=0,
               itemid=None, stay_id=None, window_start_time=None, window_end_time=None, text_offset=0):
@@ -288,7 +300,7 @@ def _paged_retrieve(
 
             return RadiologyClient(_note_path.get()).get_reports(
                 subject_id, hadm_id, start_time, end_time, limit, offset=offset, lookahead=True,
-                available_time=available_time,
+                available_time=query_available_time,
             )
         if method in ("get_ed_triage", "get_ed_vitals"):
             from .database.ed import EDClient
@@ -300,7 +312,8 @@ def _paged_retrieve(
             )
         return query_observations(gcloud_data.get_client(), method, policy.scope, {
             "start_time": start_time, "end_time": end_time, "limit": limit + 1,
-            "offset": offset, "itemid": itemid, "stay_id": stay_id, "available_time": available_time,
+            "offset": offset, "itemid": itemid, "stay_id": stay_id,
+            "available_time": query_available_time,
         })
 
     def transform(frame, arguments):
@@ -636,157 +649,125 @@ def get_patient_ed_vitals(
 
 
 def create_server(
-    benchmark_policy=None, case_registry=None, local_data_path: str | Path | None = None,
+    access_policy: AdmissionAccessPolicy | None = None,
+    *,
+    cutoff_hours: float | None = None,
+    trace_sink=None,
+    local_data_path: str | Path | None = None,
     local_note_path: str | Path | None = None,
     local_ed_path: str | Path | None = None,
     validate_data: bool = True,
-):
-    from .availability import available_tools
+    scope_resolver: ScopeResolver | None = None,
+) -> FastMCP:
+    """Register tools backed by local datasets, without authentication by default.
 
-    if (benchmark_policy is None) == (case_registry is None):
-        raise ValueError("Exactly one benchmark case scope or case registry is required")
-    source = None
-    enabled = None
+    cutoff_hours bounds clinical retrieval independently of authentication.
+    Set validate_data=False to register all tools without per-tool dataset checks.
+    """
+    if access_policy is None:
+        access_policy = AdmissionAccessPolicy()
+    if cutoff_hours is not None:
+        cutoff_hours = validate_cutoff_hours(cutoff_hours)
+        if scope_resolver is not None:
+            raise ValueError("A custom scope_resolver cannot override --cutoff-hours")
+    source, tools = _resolve_tool_data(
+        local_data_path, local_note_path, local_ed_path, validate_data=validate_data,
+    )
+    server = FastMCP("mimiciv-database-mcp")
+    for tool in tools:
+        scoped_tool = _scoped_tool(tool, cutoff_hours, scope_resolver, trace_sink)
+        local_tool = _with_tool_data(scoped_tool, source, local_note_path, local_ed_path)
+        server.tool()(_authorized_tool(local_tool, access_policy))
+    return server
+
+
+def _resolve_tool_data(
+    local_data_path: str | Path | None,
+    local_note_path: str | Path | None,
+    local_ed_path: str | Path | None,
+    *,
+    validate_data: bool,
+) -> tuple["LocalQueryClient | None", list[Callable[..., Any]]]:
     if validate_data:
-        source, enabled = available_tools(
-            local_data_path, local_note_path, local_ed_path,
-        )
-    elif local_data_path is not None:
-        from .database.local_data import LocalQueryClient
+        from .availability import available_tools
 
-        source = LocalQueryClient(local_data_path)
-    instance = FastMCP("mimiciv-database-mcp")
+        source, enabled = available_tools(local_data_path, local_note_path, local_ed_path)
+        return source, [tool for tool in _tools if tool.__name__ in enabled]
 
-    def register(function):
-        if enabled is not None and function.__name__ not in enabled:
-            return
-        function = _source_tool(function, source)
-        function = _path_tool(function, local_note_path, _note_path)
-        function = _path_tool(function, local_ed_path, _ed_path)
-        instance.tool()(function)
+    if local_data_path is None:
+        return None, _tools
 
-    if case_registry is not None:
-        # Per-case resource limits are enforced per call, after the run's case is known.
-        for function in _tools:
-            register(_registry_tool(function, case_registry))
-        _add_registry_routes(instance, case_registry)
-        return instance
-    allowed = benchmark_policy.scope.allowed_resources
-    for function in _tools:
-        name = function.__name__
-        needed = STAY_RESOURCES if name == STAY_TOOL else (BENCHMARK_TOOLS[name][1],)
-        if all(resource in allowed for resource in needed):
-            register(_scope_tool(function, benchmark_policy))
-    return instance
+    from .database.local_data import LocalQueryClient
+
+    return LocalQueryClient(local_data_path), _tools
 
 
-def _path_tool(function, path, context):
-    if path is None:
-        return function
+def _with_tool_data(
+    function,
+    source: "LocalQueryClient | None",
+    note_path: str | Path | None,
+    ed_path: str | Path | None,
+):
+    from .database import gcloud_data
 
     @wraps(function)
     def local(*args, **kwargs):
-        token = context.set(Path(path))
-        try:
+        with ExitStack() as context:
+            if ed_path is not None:
+                context.callback(_ed_path.reset, _ed_path.set(Path(ed_path)))
+            if note_path is not None:
+                context.callback(_note_path.reset, _note_path.set(Path(note_path)))
+            if source is not None:
+                client = gcloud_data.query_client
+                context.callback(client.reset, client.set(source))
             return function(*args, **kwargs)
-        finally:
-            context.reset(token)
+
     return local
 
 
-def _source_tool(function, source):
-    if source is None:
-        return function
-
-    @wraps(function)
-    def local(*args, **kwargs):
-        from .database import gcloud_data
-
-        token = gcloud_data.query_client.set(source)
-        try:
-            return function(*args, **kwargs)
-        finally:
-            gcloud_data.query_client.reset(token)
-    return local
-
-
-def _scope_tool(function, policy):
-    @wraps(function)
-    def scoped(*args, **kwargs):
-        token = _benchmark_policy.set((policy, function.__name__))
-        try:
-            return function(*args, **kwargs)
-        finally:
-            _benchmark_policy.reset(token)
-    return scoped
-
-
-def _registry_tool(function, registry):
+def _authorized_tool(function, access_policy):
     from fastmcp.server import dependencies
-    from .benchmark.tools import LeakageError
+
+    tool_signature = signature(function)
+
+    @wraps(function)
+    def authorized(*args, **kwargs):
+        headers = dependencies.get_http_headers(include={"authorization"})
+        arguments = tool_signature.bind(*args, **kwargs).arguments
+        access_policy.authorize(
+            headers.get("authorization", ""), arguments["subject_id"], arguments["hadm_id"],
+        )
+        return function(*args, **kwargs)
+
+    return authorized
+
+
+def _scoped_tool(function, cutoff_hours, scope_resolver, trace_sink):
+    from .benchmark.scope import admission_scope
+    from .benchmark.tools import BenchmarkPolicy
+
+    tool_signature = signature(function)
+    resource = "admission" if function.__name__ == STAY_TOOL else BENCHMARK_TOOLS[function.__name__][1]
 
     @wraps(function)
     def scoped(*args, **kwargs):
-        from .benchmark.contracts import CASE_HEADER, RUN_HEADER
+        # Resolve only on clinical retrieval, once across all sections of a stay.
+        @cache
+        def get_policy():
+            arguments = tool_signature.bind(*args, **kwargs).arguments
+            subject_id, hadm_id = arguments["subject_id"], arguments["hadm_id"]
+            if scope_resolver is None:
+                scope = admission_scope(subject_id, hadm_id, cutoff_hours, resource)
+            else:
+                scope = scope_resolver(AuthorizedAdmission(subject_id=subject_id, hadm_id=hadm_id))
+            return BenchmarkPolicy(scope, trace_sink)
 
-        headers = dependencies.get_http_headers()
-        policy = registry.policy(headers.get(CASE_HEADER), headers.get(RUN_HEADER))
-        if function.__name__ == STAY_TOOL and not STAY_RESOURCES.issubset(policy.scope.allowed_resources):
-            raise LeakageError("Resource is outside the benchmark scope")
-        token = _benchmark_policy.set((policy, function.__name__))
+        token = _request_policy.set((get_policy, function.__name__))
         try:
             return function(*args, **kwargs)
         finally:
-            _benchmark_policy.reset(token)
+            _request_policy.reset(token)
     return scoped
-
-
-def _add_registry_routes(instance, registry):
-    from starlette.responses import JSONResponse
-
-    @instance.custom_route("/benchmark/cases", methods=["GET"], include_in_schema=False)
-    async def cases(request):
-        from .benchmark.contracts import CONTRACT_VERSION, EVIDENCE_POLICY_VERSION
-        from .benchmark.run_store import digest
-
-        return JSONResponse({
-            "case_ids": sorted(registry.scopes),
-            "contract_version": CONTRACT_VERSION,
-            "evidence_policy_version": EVIDENCE_POLICY_VERSION,
-            "scope_hashes": {
-                case_id: digest(scope.model_dump(mode="json"))
-                for case_id, scope in registry.scopes.items()
-            },
-        })
-
-    @instance.custom_route("/benchmark/runs/{run_id}/close", methods=["POST"], include_in_schema=False)
-    async def close(request):
-        traces = registry.close(request.path_params["run_id"])
-        return JSONResponse({"traces": [trace.model_dump(mode="json") for trace in traces]})
-
-
-def load_benchmark_cases(location: Path):
-    """Load every label-free scope from a JSONL file, a cases/ folder, or a cohort folder."""
-    from .benchmark.contracts import CaseScope
-
-    directory = location / "cases" if (location / "cases").is_dir() else location
-    paths = [location] if location.is_file() else sorted(directory.glob("*.jsonl"))
-    cases = []
-    seen = set()
-    for path in paths:
-        with path.open(encoding="utf-8") as handle:
-            for number, line in enumerate(handle, 1):
-                try:
-                    scope = CaseScope.model_validate_json(line)
-                except ValueError as exc:
-                    raise ValueError(f"Invalid label-free scope at {path}:{number}: {exc}") from exc
-                if scope.case_id in seen:
-                    raise ValueError(f"Duplicate case_id: {scope.case_id}")
-                seen.add(scope.case_id)
-                cases.append(scope)
-    if not cases:
-        raise ValueError(f"No benchmark cases under {location}")
-    return cases
 
 
 def main(argv=None):
@@ -795,13 +776,14 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
     parser = argparse.ArgumentParser(description="MIMIC-IV MCP server")
     parser.add_argument("--env-file", type=Path, action="append", help="Explicit dotenv file; repeatable")
-    parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="streamable-http")
-    parser.add_argument("--benchmark", action="store_true", help=argparse.SUPPRESS)
-    scope_source = parser.add_mutually_exclusive_group(required=True)
-    scope_source.add_argument("--case-scope", type=Path, help="Serve exactly one case")
-    scope_source.add_argument(
-        "--cases", type=Path,
-        help="Serve a whole label-free cohort; clients select the case per request via headers",
+    parser.add_argument("--transport", choices=("streamable-http",), default="streamable-http")
+    parser.add_argument(
+        "--access-policy", type=Path,
+        help="Trusted OIDC issuers and admission grants JSON; when omitted, any client may query any admission",
+    )
+    parser.add_argument(
+        "--cutoff-hours", type=float,
+        help="Limit clinical data to admission time plus this many hours, with or without authentication",
     )
     parser.add_argument("--trace-file", type=Path)
     dataset_argument(parser, "local_data_path", help="Local MIMIC-IV CSV/CSV.GZ directory")
@@ -814,35 +796,28 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         load_environment(args.env_file)
-        args.local_data_path = resolve_dataset(args, "local_data_path", required=False)
+        args.local_data_path = resolve_dataset(args, "local_data_path")
         args.local_note_path = resolve_dataset(args, "local_note_path", required=False)
         args.local_ed_path = resolve_dataset(args, "local_ed_path", required=False)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    if args.transport == "stdio" and args.cases is not None:
-        parser.error("--cases requires streamable-http for per-request case/run headers")
-    if args.cases is not None and args.trace_file is not None:
-        parser.error("--trace-file applies to --case-scope; --cases returns traces per run")
-    from .benchmark.tools import BenchmarkPolicy, CaseRegistry, JsonlTrace
+    from .benchmark.tools import JsonlTrace
 
-    policy, registry = None, None
     try:
-        if args.cases is not None:
-            registry = CaseRegistry(load_benchmark_cases(args.cases))
-            logging.info("Loaded %d benchmark cases", len(registry.scopes))
+        if args.access_policy is not None:
+            access_policy = JwtAccessPolicy(args.access_policy)
         else:
-            from .benchmark.contracts import CaseScope
-            scope = CaseScope.model_validate_json(args.case_scope.read_text(encoding="utf-8"))
-            trace = JsonlTrace(args.trace_file) if args.trace_file is not None else None
-            policy = BenchmarkPolicy(scope, trace)
-        instance = create_server(policy, case_registry=registry, local_data_path=args.local_data_path,
-                                 local_note_path=args.local_note_path, local_ed_path=args.local_ed_path)
+            access_policy = AdmissionAccessPolicy()
+            logging.warning("No --access-policy given; access control is disabled and any client may query any admission")
+        trace = JsonlTrace(args.trace_file) if args.trace_file is not None else None
+        instance = create_server(
+            access_policy=access_policy, cutoff_hours=args.cutoff_hours, trace_sink=trace,
+            local_data_path=args.local_data_path, local_note_path=args.local_note_path,
+            local_ed_path=args.local_ed_path,
+        )
     except (OSError, ValueError, duckdb.Error) as exc:
         parser.error(str(exc))
     logging.info("Starting MIMIC-IV MCP benchmark server")
-    if args.transport == "stdio":
-        instance.run(transport="stdio")
-        return 0
     host = args.host or "127.0.0.1"
     instance.run(transport="streamable-http", host=host, port=args.port)
     return 0

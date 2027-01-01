@@ -34,53 +34,6 @@ class JsonlTrace:
             handle.write(trace.model_dump_json() + "\n")
 
 
-class _MemoryTrace:
-    def __init__(self):
-        self.traces: list[ToolTrace] = []
-
-    def __call__(self, trace: ToolTrace) -> None:
-        self.traces.append(trace)
-
-
-class CaseRegistry:
-    """Per-run scope policies for one long-lived multi-case benchmark server.
-
-    Each runner attempt sends its case ID and a unique run ID with every MCP request.
-    A run is bound to one case. It gets its own policy, so a leakage failure invalidates only that
-    attempt. Traces are kept in memory until the runner closes the run.
-    """
-
-    def __init__(self, scopes):
-        self.scopes = {scope.case_id: scope for scope in scopes}
-        if len(self.scopes) != len(scopes):
-            raise ValueError("Duplicate case_id in benchmark cases")
-        self._runs: dict[str, tuple["BenchmarkPolicy", _MemoryTrace]] = {}
-        self._closed: set[str] = set()
-        self._lock = Lock()
-
-    def policy(self, case_id: str | None, run_id: str | None) -> "BenchmarkPolicy":
-        if not case_id or not run_id:
-            raise LeakageError("Benchmark case and run headers are required")
-        if case_id not in self.scopes:
-            raise LeakageError("Case is not in this server's benchmark cohort")
-        with self._lock:
-            if run_id in self._closed:
-                raise LeakageError("Benchmark run is already closed")
-            if run_id not in self._runs:
-                sink = _MemoryTrace()
-                self._runs[run_id] = (BenchmarkPolicy(self.scopes[case_id], sink), sink)
-            policy = self._runs[run_id][0]
-        if policy.scope.case_id != case_id:
-            raise LeakageError("Benchmark run is bound to a different case")
-        return policy
-
-    def close(self, run_id: str) -> list[ToolTrace]:
-        with self._lock:
-            self._closed.add(run_id)
-            entry = self._runs.pop(run_id, None)
-        return list(entry[1].traces) if entry else []
-
-
 FIELDS = {
     "get_preliminary_admission_diagnosis": set(),
     **{name: set(fields) for name, fields in OBSERVATION_FIELDS.items()},
@@ -128,12 +81,15 @@ class BenchmarkPolicy:
                 history = name == "get_admission_history"
                 if history:
                     days = self.scope.history_lookback_days
-                    if days is None:
-                        raise LeakageError("Prior admission history is not enabled in this case scope")
-                    lower = self.scope.admittime - timedelta(days=days)
+                    lower = datetime.min if days is None else self.scope.admittime - timedelta(days=days)
                     upper = self.scope.admittime
                 else:
-                    lower, upper = self.scope.evidence_start_time, self.scope.cutoff_time
+                    cutoff = self.scope.cutoff_time
+                    lower = (
+                        self.scope.evidence_start_time
+                        if cutoff is not None or name in ED_FIELDS else datetime.min
+                    )
+                    upper = cutoff if cutoff is not None else datetime.max
                 start = self._bound_time(bound.arguments["start_time"], lower)
                 end = self._bound_time(bound.arguments["end_time"], upper)
                 if not lower <= start <= end <= upper:
@@ -175,7 +131,8 @@ class BenchmarkPolicy:
                 if self.trace_sink is not None:
                     try:
                         self.trace_sink(ToolTrace(
-                            case_id=self.scope.case_id, tool_source=tool_name,
+                            subject_id=self.scope.subject_id, hadm_id=self.scope.hadm_id,
+                            cutoff_hours=self.scope.cutoff_hours, tool_source=tool_name,
                             resource=resource, started_at=started_at,
                             elapsed_seconds=perf_counter() - started,
                             returned_rows=count, status=status, error=error,

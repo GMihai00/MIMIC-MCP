@@ -2,9 +2,9 @@
   "version": "2.0.0",
   "inputs": [
     {
-      "id": "mimicCases",
+      "id": "mimicAccessPolicy",
       "type": "promptString",
-      "description": "Path to benchmark case JSONL or cohort directory"
+      "description": "Path to the JWT access policy JSON"
     },
     {
       "id": "mimicDataPath",
@@ -30,7 +30,27 @@
       "label": "Start MIMIC MCP (HTTP)",
       "type": "process",
       "command": "${workspaceFolder}/.venv/bin/python",
-      "args": ["-m", "mimic_mcp", "--host", "127.0.0.1", "--cases", "${input:mimicCases}"],
+      "args": ["-m", "mimic_mcp", "--host", "127.0.0.1", "--access-policy", "${input:mimicAccessPolicy}"],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "MIMIC_LOCAL_DATA_PATH": "${input:mimicDataPath}",
+          "MIMIC_LOCAL_NOTE_PATH": "${input:mimicNotePath}",
+          "MIMIC_LOCAL_ED_PATH": "${input:mimicEdPath}"
+        }
+      },
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      }
+    },
+    {
+      "label": "Start MIMIC MCP (HTTP) no access policy",
+      "type": "process",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": ["-m", "mimic_mcp", "--host", "127.0.0.1"],
       "options": {
         "cwd": "${workspaceFolder}",
         "env": {

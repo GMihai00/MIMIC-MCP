@@ -1,14 +1,10 @@
 {
   "inputs": [
     {
-      "id": "mimicCaseId",
+      "id": "mimicBearerToken",
       "type": "promptString",
-      "description": "Case ID from the configured benchmark cohort"
-    },
-    {
-      "id": "mimicRunId",
-      "type": "promptString",
-      "description": "Unique run ID for this benchmark attempt"
+      "description": "JWT issued for the authorized patient and admission",
+      "password": true
     }
   ],
   "servers": {
@@ -16,8 +12,7 @@
       "type": "http",
       "url": "http://127.0.0.1:8081/mcp",
       "headers": {
-        "x-benchmark-case-id": "${input:mimicCaseId}",
-        "x-benchmark-run-id": "${input:mimicRunId}"
+        "Authorization": "Bearer ${input:mimicBearerToken}"
       }
     }
   }

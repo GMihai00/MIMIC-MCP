@@ -13,16 +13,21 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 from mimic_mcp.benchmark.contracts import CaseScope
-from mimic_mcp.benchmark.tools import BenchmarkPolicy, CaseRegistry, LeakageError
+from mimic_mcp.benchmark.tools import BenchmarkPolicy, LeakageError
 from mimic_mcp.database.ed import EDClient, ED_FIELDS, prepare_ed
 
 
 from mimic_mcp import server
 SCOPE = CaseScope(
-    case_id="test:1:10:6", cohort_version="test", subject_id=1, hadm_id=10,
+    subject_id=1, hadm_id=10,
     admittime=datetime(2150, 1, 1), evidence_start_time=datetime(2149, 12, 31, 22),
     cutoff_hours=6, cutoff_time=datetime(2150, 1, 1, 6),
 )
+
+
+def fixed_scope(case):
+    """Serve one fixed case scope instead of building it from the authorized admission."""
+    return lambda admission: case
 
 
 class EDTests(unittest.IsolatedAsyncioTestCase):
@@ -30,7 +35,7 @@ class EDTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "--local-ed-path"):
             EDClient(None)
         with self.assertLogs("mimic_mcp.availability", level="WARNING") as logs:
-            instance = server.create_server(BenchmarkPolicy(SCOPE))
+            instance = server.create_server(scope_resolver=fixed_scope(SCOPE))
         async with Client(instance) as session:
             self.assertNotIn("get_patient_ed_triage", {tool.name for tool in await session.list_tools()})
         self.assertTrue(any("MIMIC-IV-ED" in line for line in logs.output))
@@ -98,7 +103,7 @@ class EDTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mcp_preserves_triage_and_proxy_provenance_without_outcomes(self):
         traces = []
-        async with Client(server.create_server(BenchmarkPolicy(SCOPE, traces.append), local_ed_path=self.root)) as session:
+        async with Client(server.create_server(scope_resolver=fixed_scope(SCOPE), trace_sink=traces.append, local_ed_path=self.root)) as session:
             response = await session.call_tool("get_patient_ed_triage", {"subject_id": 1, "hadm_id": 10})
             row = response.data["rows"][0]
             self.assertEqual(row["chiefcomplaint"], self.rows["triage"][0][-1])
@@ -117,8 +122,27 @@ class EDTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("Forbidden outcome", json.dumps(output.data))
         self.assertEqual([trace.resource for trace in traces], ["ed_triage", "ed_vitals"])
 
+    async def test_no_cutoff_keeps_ed_linkage_and_accepts_later_vitals(self):
+        scope = SCOPE.model_copy(update={"cutoff_hours": None, "cutoff_time": None})
+        instance = server.create_server(scope_resolver=fixed_scope(scope), local_ed_path=self.root)
+        args = {"subject_id": 1, "hadm_id": 10}
+        async with Client(instance) as session:
+            triage = (await session.call_tool("get_patient_ed_triage", args)).data
+            self.assertEqual([row["ed_stay_id"] for row in triage["rows"]], [700])
+            self.assertIsNone(triage["availability_cutoff"])
+            vitals = (await session.call_tool("get_patient_ed_vitals", args)).data
+            self.assertEqual([row["heartrate"] for row in vitals["rows"]], [71, 72, 73, 74])
+            narrowed = (await session.call_tool("get_patient_ed_vitals", {
+                **args, "end_time": "2150-01-01 06:00:00",
+            })).data
+            self.assertEqual([row["heartrate"] for row in narrowed["rows"]], [71, 72, 73])
+            narrowed_triage = (await session.call_tool("get_patient_ed_triage", {
+                **args, "start_time": "2150-01-01 00:00:00",
+            })).data
+            self.assertEqual(narrowed_triage["row_count"], 0)
+
     async def test_vital_pages_and_narrow_windows_keep_the_frozen_encounter(self):
-        async with Client(server.create_server(BenchmarkPolicy(SCOPE), local_ed_path=self.root)) as session:
+        async with Client(server.create_server(scope_resolver=fixed_scope(SCOPE), local_ed_path=self.root)) as session:
             arguments = {"subject_id": 1, "hadm_id": 10, "limit": 1}
             values, pages = [], 0
             while True:
@@ -143,7 +167,7 @@ class EDTests(unittest.IsolatedAsyncioTestCase):
         text = 'Synthetic "quoted" complaint \u03b1\n' * 1000
         self.rows["triage"][0] = (*self.rows["triage"][0][:-1], text)
         self.prepare()
-        async with Client(server.create_server(BenchmarkPolicy(SCOPE), local_ed_path=self.root)) as session:
+        async with Client(server.create_server(scope_resolver=fixed_scope(SCOPE), local_ed_path=self.root)) as session:
             arguments = {"subject_id": 1, "hadm_id": 10}
             fragments, pages = [], 0
             while True:
@@ -179,26 +203,24 @@ class EDTests(unittest.IsolatedAsyncioTestCase):
     async def test_ambiguous_links_withhold_only_ed_evidence_without_invalidating_admission(self):
         self.rows["triage"].append(self.rows["triage"][0])
         self.prepare()
-        policy = BenchmarkPolicy(SCOPE)
-        async with Client(server.create_server(policy, local_ed_path=self.root)) as session:
+        async with Client(server.create_server(scope_resolver=fixed_scope(SCOPE), local_ed_path=self.root)) as session:
             triage = (await session.call_tool("get_patient_ed_triage", {"subject_id": 1, "hadm_id": 10})).data
             self.assertEqual(triage["status"], "no_data")
             self.assertEqual(triage["encounter_linkage"], "ambiguous_ed_triage")
             self.assertIn("withheld", triage["unavailable_reason"])
             vitals = (await session.call_tool("get_patient_ed_vitals", {"subject_id": 1, "hadm_id": 10})).data
             self.assertEqual(vitals["row_count"], 3)
-            self.assertFalse(policy.failed)
         self.rows["edstays"].append((1, 10, 704, *self.rows["edstays"][0][3:]))
         self.prepare()
         traces = []
-        policy = BenchmarkPolicy(SCOPE, traces.append)
-        async with Client(server.create_server(policy, local_ed_path=self.root)) as session:
+        async with Client(server.create_server(
+            scope_resolver=fixed_scope(SCOPE), trace_sink=traces.append, local_ed_path=self.root,
+        )) as session:
             for tool in ("get_patient_ed_triage", "get_patient_ed_vitals"):
                 page = (await session.call_tool(tool, {"subject_id": 1, "hadm_id": 10})).data
                 self.assertEqual(page["status"], "no_data")
                 self.assertEqual(page["encounter_linkage"], "ambiguous_ed_encounter")
                 self.assertIn("withheld", page["unavailable_reason"])
-        self.assertFalse(policy.failed)
         self.assertEqual([trace.status for trace in traces], ["no_data", "no_data"])
         frame = pandas.DataFrame([{
             "subject_id": 1, "hadm_id": 10,
@@ -208,6 +230,7 @@ class EDTests(unittest.IsolatedAsyncioTestCase):
         def other_evidence(subject_id, hadm_id, start_time=None, end_time=None):
             return frame
 
+        policy = BenchmarkPolicy(SCOPE, traces.append)
         result = policy.wrap(
             "get_transfer_summary", other_evidence, "get_patient_transfer_history", "transfers",
         )(1, 10)
@@ -216,13 +239,11 @@ class EDTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(policy.failed)
 
     async def test_resource_and_bound_rejections_happen_before_query(self):
-        registry = CaseRegistry([SCOPE.model_copy(update={"allowed_resources": ("labs",)})])
-        headers = {"x-benchmark-case-id": SCOPE.case_id, "x-benchmark-run-id": "ed-denied"}
-        with patch("fastmcp.server.dependencies.get_http_headers", return_value=headers):
-            with patch.object(EDClient, "get_observations", autospec=True) as query:
-                async with Client(server.create_server(case_registry=registry, local_ed_path=self.root)) as session:
-                    with self.assertRaisesRegex(ToolError, "outside the benchmark scope"):
-                        await session.call_tool("get_patient_ed_triage", {"subject_id": 1, "hadm_id": 10})
+        restricted = SCOPE.model_copy(update={"allowed_resources": ("labs",)})
+        with patch.object(EDClient, "get_observations", autospec=True) as query:
+            async with Client(server.create_server(scope_resolver=fixed_scope(restricted), local_ed_path=self.root)) as session:
+                with self.assertRaisesRegex(ToolError, "Resource is outside"):
+                    await session.call_tool("get_patient_ed_triage", {"subject_id": 1, "hadm_id": 10})
             query.assert_not_called()
         for changes in (
             {"subject_id": 2}, {"hadm_id": 11},
@@ -230,7 +251,7 @@ class EDTests(unittest.IsolatedAsyncioTestCase):
             {"window_end_time": "2150-01-01 06:00:01"},
         ):
             with patch.object(EDClient, "get_observations", autospec=True) as query:
-                async with Client(server.create_server(BenchmarkPolicy(SCOPE), local_ed_path=self.root)) as session:
+                async with Client(server.create_server(scope_resolver=fixed_scope(SCOPE), local_ed_path=self.root)) as session:
                     with self.assertRaises(ToolError):
                         await session.call_tool("get_patient_ed_vitals", {"subject_id": 1, "hadm_id": 10, **changes})
             query.assert_not_called()

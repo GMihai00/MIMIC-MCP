@@ -1,9 +1,10 @@
 """Versioned contracts shared by cohort construction, tools, and runners."""
 
+import math
 from datetime import datetime, timedelta
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictFloat, StrictInt, model_validator
 
 
 CONTRACT_VERSION = "mimic-diagnosis-v2"
@@ -17,13 +18,23 @@ RESOURCES: tuple[Resource, ...] = (
     "icu_assessments", "urine_output", "ed_triage", "ed_vitals", "procedures", "medications",
 )
 PositiveId = Annotated[int, Field(strict=True, gt=0)]
+
+
+def validate_cutoff_hours(value: int | float) -> float:
+    value = float(value)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("cutoff_hours must be a finite, nonnegative number")
+    try:
+        timedelta(hours=value)
+    except OverflowError as exc:
+        raise ValueError("cutoff_hours exceeds the supported duration range") from exc
+    return value
+
+
+# StrictInt | StrictFloat accepts JSON integers and fractions but rejects booleans and strings.
+CutoffHours = Annotated[StrictInt | StrictFloat, AfterValidator(validate_cutoff_hours)]
 NonEmpty = Annotated[str, Field(min_length=1, pattern=r"\S")]
 AttemptStatus = Literal["ok", "error", "invalid_prediction", "protocol_error", "tool_error"]
-
-
-# HTTP headers that bind each MCP request to one benchmark case and attempt.
-CASE_HEADER = "x-benchmark-case-id"
-RUN_HEADER = "x-benchmark-run-id"
 
 
 class Contract(BaseModel):
@@ -34,16 +45,14 @@ class Contract(BaseModel):
 
 class CaseScope(Contract):
     contract_version: Literal["mimic-diagnosis-v2"] = CONTRACT_VERSION
-    case_id: NonEmpty
-    cohort_version: NonEmpty
     subject_id: PositiveId
     hadm_id: PositiveId
     admittime: datetime
     evidence_start_time: datetime = Field(
         default_factory=lambda data: data.get("admittime"), validate_default=True,
     )
-    cutoff_hours: Literal[6, 12, 24]
-    cutoff_time: datetime
+    cutoff_hours: CutoffHours | None = None
+    cutoff_time: datetime | None = None
     allowed_resources: tuple[Resource, ...] = RESOURCES
     target_icd_version: Literal[9, 10] | None = Field(
         default=None, exclude_if=lambda value: value is None,
@@ -54,13 +63,19 @@ class CaseScope(Contract):
 
     @model_validator(mode="after")
     def validate_scope(self) -> Self:
-        if any(value.tzinfo is not None for value in (
+        if any(value is not None and value.tzinfo is not None for value in (
             self.admittime, self.evidence_start_time, self.cutoff_time,
         )):
             raise ValueError("MIMIC timestamps must be timezone-naive")
         if self.evidence_start_time > self.admittime:
             raise ValueError("evidence_start_time must not follow admission")
-        if self.cutoff_time != self.admittime + timedelta(hours=self.cutoff_hours):
+        try:
+            expected_cutoff = (
+                None if self.cutoff_hours is None else self.admittime + timedelta(hours=self.cutoff_hours)
+            )
+        except OverflowError as exc:
+            raise ValueError("cutoff_time exceeds the timestamp range") from exc
+        if self.cutoff_time != expected_cutoff:
             raise ValueError("cutoff_time must equal admittime plus cutoff_hours")
         if not self.allowed_resources or len(set(self.allowed_resources)) != len(self.allowed_resources):
             raise ValueError("allowed_resources must be non-empty and unique")
@@ -150,7 +165,7 @@ class Prediction(Contract):
     )
     subject_id: PositiveId
     hadm_id: PositiveId
-    cutoff_hours: Literal[6, 12, 24]
+    cutoff_hours: CutoffHours
     top_diagnoses: tuple[RankedDiagnosis, ...]
     abstain: bool
     abstain_reason: str | None
@@ -184,7 +199,7 @@ class Prediction(Contract):
             if (
                 evidence.resource not in scope.allowed_resources
                 or evidence.timestamp.tzinfo is not None
-                or evidence.timestamp > scope.cutoff_time
+                or (scope.cutoff_time is not None and evidence.timestamp > scope.cutoff_time)
             ):
                 raise ValueError("Prediction evidence is outside the case scope")
             if evidence.resource == "history":
@@ -214,7 +229,9 @@ class Usage(Contract):
 
 
 class ToolTrace(Contract):
-    case_id: NonEmpty
+    subject_id: PositiveId
+    hadm_id: PositiveId
+    cutoff_hours: CutoffHours | None
     tool_source: NonEmpty
     resource: Resource
     started_at: datetime
@@ -229,7 +246,6 @@ class AttemptResult(Contract):
     run_key: NonEmpty
     attempt: PositiveId
     case_concurrency: PositiveId = 1
-    case_id: NonEmpty
     scope: CaseScope
     setup_id: NonEmpty
     config_sha256: NonEmpty
