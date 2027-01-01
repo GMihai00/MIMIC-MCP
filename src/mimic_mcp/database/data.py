@@ -1,14 +1,9 @@
-from contextvars import ContextVar
+"""Clinical query helpers. Pass the database client as the first argument."""
 
-client = None
-query_client = ContextVar("mimiciv_query_client", default=None)
+from .local_data import LocalQueryClient
 
 
-def get_client():
-    """Resolve an explicitly configured per-server or injected database client."""
-    local_client = query_client.get()
-    if local_client is not None:
-        return local_client
+def require_client(client: LocalQueryClient | None) -> LocalQueryClient:
     if client is None:
         raise ValueError("No MIMIC data source configured; start the MCP server with --local-data-path")
     return client
@@ -71,7 +66,7 @@ def get_client():
 #        |
 #     d_items
 
-def get_diagnoses_with_descriptions(subject_id, hadm_id):
+def get_diagnoses_with_descriptions(client, subject_id, hadm_id):
     """Get all diagnoses for a patient with disease descriptions."""
     query = f"""
     SELECT 
@@ -88,10 +83,10 @@ def get_diagnoses_with_descriptions(subject_id, hadm_id):
     WHERE di.subject_id = {subject_id} AND di.hadm_id = {hadm_id}
     ORDER BY di.seq_num
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_procedures_with_descriptions(subject_id, hadm_id, start_time=None, end_time=None):
+def get_procedures_with_descriptions(client, subject_id, hadm_id, start_time=None, end_time=None):
     """Get procedures with descriptions for a patient."""
     time_filter = ""
     if start_time and end_time:
@@ -114,10 +109,10 @@ def get_procedures_with_descriptions(subject_id, hadm_id, start_time=None, end_t
     WHERE pi.subject_id = {subject_id} AND pi.hadm_id = {hadm_id}
       {time_filter}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_prescribed_medication(subject_id, hadm_id, start_time=None, end_time=None):
+def get_prescribed_medication(client, subject_id, hadm_id, start_time=None, end_time=None):
     """Get medications administered in admissions for a patient."""
     time_filter = ""
     if start_time and end_time:
@@ -147,10 +142,10 @@ def get_prescribed_medication(subject_id, hadm_id, start_time=None, end_time=Non
       {time_filter}
     ORDER BY poe_seq ASC
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_abnormal_lab_results(subject_id, hadm_id, start_time=None, end_time=None, limit=500):
+def get_abnormal_lab_results(client, subject_id, hadm_id, start_time=None, end_time=None, limit=500):
     """Get abnormal lab results for a patient admission."""
     time_filter = ""
     if start_time and end_time:
@@ -183,10 +178,10 @@ def get_abnormal_lab_results(subject_id, hadm_id, start_time=None, end_time=None
     ORDER BY le.charttime DESC
     LIMIT {limit}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_omr_in_time_bounds(subject_id, start_time=None, end_time=None, limit=500):
+def get_omr_in_time_bounds(client, subject_id, start_time=None, end_time=None, limit=500):
     """Get OMR records for a subject within a chartdate time range."""
     time_filter = ""
     if start_time and end_time:
@@ -209,9 +204,9 @@ def get_omr_in_time_bounds(subject_id, start_time=None, end_time=None, limit=500
     ORDER BY chartdate DESC, seq_num DESC
     LIMIT {limit}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
-def get_vital_signs(subject_id, hadm_id, start_time=None, end_time=None, limit=500):
+def get_vital_signs(client, subject_id, hadm_id, start_time=None, end_time=None, limit=500):
     """Get vital signs from ICU stay for a patient, optionally within a time window."""
     time_filter = ""
     if start_time and end_time:
@@ -238,10 +233,10 @@ def get_vital_signs(subject_id, hadm_id, start_time=None, end_time=None, limit=5
     ORDER BY ce.charttime DESC
     LIMIT {limit}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_preliminary_admission_diagnosis(subject_id, hadm_id):
+def get_preliminary_admission_diagnosis(client, subject_id, hadm_id):
     """Get admission summary with diagnoses count and details."""
     query = f"""
     SELECT subject_id, hadm_id, di.icd_code, long_title as diagnosis_or_icd_description
@@ -251,10 +246,10 @@ def get_preliminary_admission_diagnosis(subject_id, hadm_id):
             AND di.icd_version = d.icd_version
         WHERE subject_id = {subject_id} AND hadm_id = {hadm_id}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_transfer_summary(subject_id, hadm_id, start_time=None, end_time=None):
+def get_transfer_summary(client, subject_id, hadm_id, start_time=None, end_time=None):
     """Get transfer summary for a patient admission."""
     time_filter = ""
     if start_time and end_time:
@@ -275,10 +270,11 @@ def get_transfer_summary(subject_id, hadm_id, start_time=None, end_time=None):
       {time_filter}
     ORDER BY intime ASC
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
 def get_medication_administration_data(
+    client,
     subject_id,
     hadm_id,
     start_time=None,
@@ -322,10 +318,10 @@ def get_medication_administration_data(
     ORDER BY e.charttime, d.emar_seq
     LIMIT {limit}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_icu_stay_summary(subject_id, hadm_id, start_time=None, end_time=None):
+def get_icu_stay_summary(client, subject_id, hadm_id, start_time=None, end_time=None):
     """Get ICU stay summary for a patient admission."""
     time_filter = ""
     if start_time and end_time:
@@ -346,10 +342,10 @@ def get_icu_stay_summary(subject_id, hadm_id, start_time=None, end_time=None):
       {time_filter}
     ORDER BY intime ASC
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_patient_events_in_icu(subject_id, hadm_id, stay_id, start_time=None, end_time=None, limit=500):
+def get_patient_events_in_icu(client, subject_id, hadm_id, stay_id, start_time=None, end_time=None, limit=500):
     """Get all events for a patient in ICU based on stay_id."""
     time_filter = ""
     if start_time and end_time:
@@ -378,10 +374,10 @@ def get_patient_events_in_icu(subject_id, hadm_id, stay_id, start_time=None, end
     ORDER BY ce.charttime ASC
     LIMIT {limit}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_patient_events_in_icu_filtered(subject_id, hadm_id, stay_id, start_time=None, end_time=None, irrelevant_labels=None, limit=500):
+def get_patient_events_in_icu_filtered(client, subject_id, hadm_id, stay_id, start_time=None, end_time=None, irrelevant_labels=None, limit=500):
     """Get a filtered subset of ICU chart events to reduce noise."""
     if irrelevant_labels is None:
         irrelevant_labels = [
@@ -420,10 +416,10 @@ def get_patient_events_in_icu_filtered(subject_id, hadm_id, stay_id, start_time=
     ORDER BY ce.charttime ASC
     LIMIT {limit}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_datetimeevents(subject_id, hadm_id, stay_id, start_time=None, end_time=None, limit=200):
+def get_datetimeevents(client, subject_id, hadm_id, stay_id, start_time=None, end_time=None, limit=200):
     """Get ICU datetime events for a stay."""
     time_filter = ""
     if start_time and end_time:
@@ -452,10 +448,10 @@ def get_datetimeevents(subject_id, hadm_id, stay_id, start_time=None, end_time=N
     ORDER BY de.charttime ASC
     LIMIT {limit}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_ingredientevents(subject_id, hadm_id, stay_id, start_time=None, end_time=None, limit=200):
+def get_ingredientevents(client, subject_id, hadm_id, stay_id, start_time=None, end_time=None, limit=200):
     """Get ICU ingredient events for a stay."""
     time_filter = ""
     if start_time and end_time:
@@ -487,10 +483,10 @@ def get_ingredientevents(subject_id, hadm_id, stay_id, start_time=None, end_time
     ORDER BY ie.starttime ASC
     LIMIT {limit}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_inputevents(subject_id, hadm_id, stay_id, start_time=None, end_time=None, limit=200):
+def get_inputevents(client, subject_id, hadm_id, stay_id, start_time=None, end_time=None, limit=200):
     """Get ICU input events for a stay."""
     time_filter = ""
     if start_time and end_time:
@@ -524,10 +520,10 @@ def get_inputevents(subject_id, hadm_id, stay_id, start_time=None, end_time=None
     ORDER BY ie.starttime ASC
     LIMIT {limit}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_outputevents(subject_id, hadm_id, stay_id, start_time=None, end_time=None, limit=200):
+def get_outputevents(client, subject_id, hadm_id, stay_id, start_time=None, end_time=None, limit=200):
     """Get ICU output events for a stay."""
     time_filter = ""
     if start_time and end_time:
@@ -556,10 +552,10 @@ def get_outputevents(subject_id, hadm_id, stay_id, start_time=None, end_time=Non
     ORDER BY oe.charttime ASC
     LIMIT {limit}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_procedureevents(subject_id, hadm_id, stay_id, start_time=None, end_time=None, limit=200):
+def get_procedureevents(client, subject_id, hadm_id, stay_id, start_time=None, end_time=None, limit=200):
     """Get ICU procedure events for a stay."""
     time_filter = ""
     if start_time and end_time:
@@ -592,17 +588,17 @@ def get_procedureevents(subject_id, hadm_id, stay_id, start_time=None, end_time=
     ORDER BY pe.starttime ASC
     LIMIT {limit}
     """
-    return get_client().query(query).to_dataframe()
+    return client.query(query).to_dataframe()
 
 
-def get_end_to_end_hospital_stay_data(subject_id, hadm_id):
+def get_end_to_end_hospital_stay_data(client, subject_id, hadm_id):
     """Get all relevant data for a patient's hospital stay from admission to discharge."""
-    admission_summary = get_preliminary_admission_diagnosis(subject_id, hadm_id)
-    transfer_summary = get_transfer_summary(subject_id, hadm_id)
-    procedures = get_procedures_with_descriptions(subject_id, hadm_id)
-    prescribed_medications = get_prescribed_medication(subject_id, hadm_id)
-    medication_administration = get_medication_administration_data(subject_id, hadm_id)
-    icu_stay_summary = get_icu_stay_summary(subject_id, hadm_id)
+    admission_summary = get_preliminary_admission_diagnosis(client, subject_id, hadm_id)
+    transfer_summary = get_transfer_summary(client, subject_id, hadm_id)
+    procedures = get_procedures_with_descriptions(client, subject_id, hadm_id)
+    prescribed_medications = get_prescribed_medication(client, subject_id, hadm_id)
+    medication_administration = get_medication_administration_data(client, subject_id, hadm_id)
+    icu_stay_summary = get_icu_stay_summary(client, subject_id, hadm_id)
 
     return {
         "admission_summary": admission_summary,

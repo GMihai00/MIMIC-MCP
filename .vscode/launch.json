@@ -1,0 +1,46 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "MIMIC MCP: Start server (no authentication)",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "module": "mimic_mcp",
+      "console": "integratedTerminal",
+      "args": ["--host", "127.0.0.1"],
+      "envFile": "${workspaceFolder}/.env"
+    },
+    {
+      "name": "MIMIC MCP: Run sample client",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "program": "${workspaceFolder}/samples/client.py",
+      "console": "integratedTerminal",
+      "args": ["${input:subjectId}", "${input:hadmId}"],
+      "env": {
+        "MIMIC_BEARER_TOKEN": "${input:mimicBearerToken}"
+      }
+    }
+  ],
+  "inputs": [
+    {
+      "id": "subjectId",
+      "type": "promptString",
+      "description": "MIMIC-IV subject_id"
+    },
+    {
+      "id": "hadmId",
+      "type": "promptString",
+      "description": "MIMIC-IV hadm_id"
+    },
+    {
+      "id": "mimicBearerToken",
+      "type": "promptString",
+      "description": "JWT without the Bearer prefix; leave empty for open access",
+      "password": true,
+      "default": ""
+    }
+  ]
+}

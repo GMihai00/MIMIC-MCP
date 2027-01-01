@@ -160,12 +160,28 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             "audience": "mimic-mcp",
             "grants": [{"subject_id": 1, "hadm_id": 10, "trusted_issuers": ["https://issuer.example"]}],
         }))
-        instance = create_server(JwtAccessPolicy(access_path), cutoff_hours=6, validate_data=False)
-        with patch("mimic_mcp.database.gcloud_data.get_client") as get_client:
+        instance = create_server(JwtAccessPolicy(access_path), cutoff_hours=6, local_data_path=self.data)
+        with patch("mimic_mcp.database.local_data.LocalQueryClient.query") as query:
             async with Client(instance) as client:
                 with self.assertRaisesRegex(ToolError, "Bearer token is required"):
                     await client.call_tool("get_patient_transfer_history", {"subject_id": 1, "hadm_id": 10})
-            get_client.assert_not_called()
+            query.assert_not_called()
+
+    async def test_concurrent_servers_use_their_own_data_sources(self):
+        other = self.root / "other"
+        write_table(other, "hosp", "transfers", [{
+            "subject_id": 1, "hadm_id": 10, "eventtype": "transfer", "careunit": "Other unit",
+            "intime": "2150-01-01 01:00:00", "outtime": "2150-01-02 00:00:00",
+        }])
+        first = create_server(local_data_path=self.data, validate_data=False)
+        second = create_server(local_data_path=other, validate_data=False)
+        async with Client(first) as a, Client(second) as b:
+            results = await asyncio.gather(*(
+                client.call_tool("get_patient_transfer_history", {"subject_id": 1, "hadm_id": 10})
+                for client in (a, b)
+            ))
+        self.assertEqual([result.data["rows"][0]["careunit"] for result in results],
+                         ["Synthetic unit", "Other unit"])
 
     async def test_benchmark_scope_remains_enforced_with_optional_datasets_absent(self):
         with self.assertLogs("mimic_mcp.availability", level="WARNING"):
@@ -355,6 +371,8 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                         self.fail("HTTP server did not become ready")
                     self.assertNotEqual(reply.status_code, 404)
                     endpoint = base + "/mcp"
+                    async with Client(endpoint) as client:
+                        self.assertIn("get_patient_transfer_history", [tool.name for tool in await client.list_tools()])
                     args = {"subject_id": 1, "hadm_id": 10}
                     for headers, message in (
                         ({}, "Bearer token is required"),
@@ -408,6 +426,8 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=10)
+            output.seek(0)
+            self.assertNotIn("Error in standalone SSE writer", output.read())
 
     def test_explicit_dataset_argument_overrides_client_environment(self):
         with patch.dict(os.environ, {"MIMIC_LOCAL_DATA_PATH": str(self.root / "environment")}):

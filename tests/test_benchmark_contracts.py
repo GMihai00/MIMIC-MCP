@@ -113,14 +113,13 @@ class ContractTests(unittest.TestCase):
         )})
         uncoded.check_scope(scope(target_icd_version=9))
 
-    def test_encounter_start_preserves_admission_anchor_and_rejects_old_contracts(self):
+    def test_encounter_start_preserves_admission_anchor_and_rejects_invalid_times(self):
         start = scope().admittime - timedelta(hours=2)
         encounter = scope(evidence_start_time=start)
         self.assertEqual(encounter.cutoff_time, encounter.admittime + timedelta(hours=6))
         self.assertEqual(CaseScope.model_validate_json(encounter.model_dump_json()), encounter)
         self.assertEqual(scope().evidence_start_time, scope().admittime)
         for updates in (
-            {"contract_version": "mimic-diagnosis-v1"},
             {"admittime": None},
             {"evidence_start_time": scope().admittime + timedelta(seconds=1)},
             {"evidence_start_time": start.replace(tzinfo=timezone.utc)},

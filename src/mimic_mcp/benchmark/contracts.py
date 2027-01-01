@@ -1,4 +1,4 @@
-"""Versioned contracts shared by cohort construction, tools, and runners."""
+"""Contracts shared by cohort construction, tools, and runners."""
 
 import math
 from datetime import datetime, timedelta
@@ -7,8 +7,6 @@ from typing import Annotated, Literal, Self
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictFloat, StrictInt, model_validator
 
 
-CONTRACT_VERSION = "mimic-diagnosis-v2"
-EVIDENCE_POLICY_VERSION = "clinical-context-availability-v7"
 Resource = Literal[
     "admission", "history", "labs", "microbiology", "vitals", "transfers", "radiology",
     "icu_assessments", "urine_output", "ed_triage", "ed_vitals", "procedures", "medications",
@@ -44,7 +42,6 @@ class Contract(BaseModel):
 
 
 class CaseScope(Contract):
-    contract_version: Literal["mimic-diagnosis-v2"] = CONTRACT_VERSION
     subject_id: PositiveId
     hadm_id: PositiveId
     admittime: datetime
@@ -242,7 +239,6 @@ class ToolTrace(Contract):
 
 
 class AttemptResult(Contract):
-    contract_version: Literal["mimic-experiment-result-v1"] = "mimic-experiment-result-v1"
     run_key: NonEmpty
     attempt: PositiveId
     case_concurrency: PositiveId = 1
@@ -265,7 +261,6 @@ class AttemptResult(Contract):
 
 
 class RunSpec(Contract):
-    contract_version: Literal["mimic-diagnosis-v2"] = CONTRACT_VERSION
     run_id: NonEmpty
     cohort_version: NonEmpty
     mapping_version: NonEmpty

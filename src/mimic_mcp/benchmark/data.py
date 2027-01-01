@@ -1,4 +1,4 @@
-"""Parameterized cohort extraction; MCP retrieval uses database.gcloud_data."""
+"""Parameterized cohort extraction; MCP retrieval uses database.data."""
 
 from collections.abc import Mapping
 from datetime import datetime

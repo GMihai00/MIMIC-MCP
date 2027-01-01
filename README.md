@@ -68,12 +68,12 @@ Pass the local MIMIC-IV data path and, optionally, a time cutoff and an [access 
 mimic-mcp --local-data-path /data/mimic-iv/3.1 --cutoff-hours 6 --access-policy /path/to/access.json
 ```
 
-| Server option      | Default            | Effect                                                                                                                                                  |
-| ------------------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--cutoff-hours`   | none (no cutoff)   | Finite, nonnegative hours such as `6` or `2.5` after admission. Applies to clinical queries with or without `--access-policy`. |
-| `--access-policy`  | none (open access) | [Access-policy JSON](#access-policy-config) that restricts which patient/admission each client may query.                                              |
-| `--trace-file`     | none               | Append JSONL traces with separate `subject_id`, `hadm_id`, and `cutoff_hours` fields (`null` when no cutoff is set). |
-| `--host`, `--port` | `127.0.0.1`, `8081`| Streamable HTTP bind address.                                                                                                                           |
+| Server option          | Default                 | Effect                                                                                                                               |
+| ---------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `--cutoff-hours`     | none (no cutoff)        | Finite, nonnegative hours such as `6` or `2.5` after admission. Applies to clinical queries with or without `--access-policy`. |
+| `--access-policy`    | none (open access)      | [Access-policy JSON](#access-policy-config) that restricts which patient/admission each client may query.                             |
+| `--trace-file`       | none                    | Append JSONL traces with separate `subject_id`, `hadm_id`, and `cutoff_hours` fields (`null` when no cutoff is set).         |
+| `--host`, `--port` | `127.0.0.1`, `8081` | Streamable HTTP bind address.                                                                                                        |
 
 ### Time cutoff
 
@@ -83,7 +83,21 @@ Omitting `--cutoff-hours` removes the server's upper time limit. Prior-admission
 
 Add the paths for any optional datasets you prepared. Command-line paths override environment variables. To read a dotenv file, pass `--env-file /path/to/config.env` explicitly. If tools are missing, check the startup warnings, supply or prepare the missing data, and restart.
 
-Connect your Streamable HTTP client to `http://127.0.0.1:8081/mcp`. The server binds to loopback by default. Use TLS if serving beyond loopback.
+Connect your Streamable HTTP client to `http://127.0.0.1:8081/mcp`. The server handles requests independently without keeping an MCP session open between calls. It binds to loopback by default. Use TLS if serving beyond loopback.
+
+### Run the sample client
+
+For local testing without authentication, set `MIMIC_LOCAL_DATA_PATH` in the workspace root `.env` file. Optionally set `MIMIC_LOCAL_NOTE_PATH` and `MIMIC_LOCAL_ED_PATH` there too. Select **MIMIC MCP: Start server (no authentication)** in VS Code and press **F5**. The launch configuration loads `.env` without prompting for paths. Leave the server running on `127.0.0.1:8081`.
+
+Start the server with `hosp/transfers` available. In VS Code, select **MIMIC MCP: Run sample client** and press **F5**. Enter a `subject_id` and `hadm_id` from your dataset. Leave the JWT prompt blank for open access, or enter the token without the `Bearer` prefix.
+
+From a terminal, run [the sample](samples/client.py) with your IDs in place of `1` and `10`. For authenticated access, supply the JWT through `MIMIC_BEARER_TOKEN`.
+
+```bash
+.venv/bin/python samples/client.py 1 10
+```
+
+The client prints the admission's transfer history as JSON. Use `--url` to override the default endpoint.
 
 ## Access control
 
@@ -97,13 +111,13 @@ The server verifies the signature, issuer, audience, and expiry. Both the token 
 
 The access-policy JSON contains only the audience and grants below. Unknown fields are rejected, so older configs with `cutoff_hours` or `history_lookback_days` fail at startup.
 
-| Field                        | Type                              | Meaning                                                                                                   |
-| ---------------------------- | --------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `audience`                   | non-empty string                  | Required JWT `aud` value.                                                                                 |
-| `grants`                     | non-empty array                   | Each entry allows its trusted issuers to authorize one patient/admission pattern.                          |
-| `grants[].subject_id`        | positive integer or `"*"`         | Patient the grant covers.                                                                                 |
-| `grants[].hadm_id`           | positive integer or `"*"`         | Admission the grant covers.                                                                               |
-| `grants[].trusted_issuers`   | non-empty array of issuer URLs    | OIDC issuers whose tokens this grant accepts. HTTPS, or `http` on loopback only.                          |
+| Field                        | Type                           | Meaning                                                                            |
+| ---------------------------- | ------------------------------ | ---------------------------------------------------------------------------------- |
+| `audience`                 | non-empty string               | Required JWT `aud` value.                                                        |
+| `grants`                   | non-empty array                | Each entry allows its trusted issuers to authorize one patient/admission pattern.  |
+| `grants[].subject_id`      | positive integer or `"*"`    | Patient the grant covers.                                                          |
+| `grants[].hadm_id`         | positive integer or `"*"`    | Admission the grant covers.                                                        |
+| `grants[].trusted_issuers` | non-empty array of issuer URLs | OIDC issuers whose tokens this grant accepts. HTTPS, or `http` on loopback only. |
 
 Grants for the same pair are combined. For example, using synthetic IDs:
 
@@ -244,3 +258,43 @@ async with Client(transport) as client:
 ```
 
 Run the `async with` block from the runner's async code, and call `issuer.close()` when the runner shuts down. The agent only gets the connected client, never the token or signing key. The server still rejects any call outside the grant, even though this issuer will sign any grant the runner requests.
+
+## Build and test the package
+
+MIMIC MCP is distributed as a Python wheel (`.whl`), not a NuGet package. From the repository root, use Python 3.12 or newer to build the wheel and install it in a fresh virtual environment:
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip wheel --no-deps --wheel-dir dist .
+python -m pip install dist/mimic_mcp-1.0.0-py3-none-any.whl
+```
+
+Use the filename printed by `pip wheel` if the package version differs from the example.
+
+Check the installed dependencies, verify the CLI starts, and run the test suite against the installed package:
+
+```bash
+python -m pip check
+mimic-mcp --help
+python -m unittest discover -s tests -v
+```
+
+The tests use synthetic data and do not require a MIMIC download. The HTTP integration tests need permission to bind to local loopback ports. A successful run ends with `OK`.
+
+## Get to know more
+
+For more client usage sample, visit the [GitHub repository](https://github.com/GMihai00/MIMIC-MCP). You can find more usage `samples` as well as instructions on how to contribute to the repo.
+
+## Contributing
+
+Contributions are welcome, from bug fixes to new model providers. Fork the
+repository, make your change with tests, and open a pull request against
+`master`; it is merged once the CI checks pass and a maintainer approves it.
+
+To add a provider, subclass `rta_harness.Agent` and implement `chat()`. The
+base class already supplies MCP tool registration, delegation to other
+agents, token-usage tracking, and OpenTelemetry instrumentation, so a new
+provider only has to translate between the harness and its model API.
+`CopilotMCPAgent` and `OllamaMCPAgent` are reference implementations, and
+agents from different providers can be mixed in the same fleet.

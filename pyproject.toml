@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mimic-mcp"
-version = "0.1.0"
+version = "1.0.0"
 description = "Local MIMIC-IV, Note and ED retrieval over MCP."
 readme = "README.md"
 requires-python = ">=3.12"

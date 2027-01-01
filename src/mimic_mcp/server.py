@@ -1,8 +1,8 @@
 import logging
 import json
 import math
-from contextlib import ExitStack
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from functools import cache, wraps
 from inspect import signature
@@ -26,8 +26,14 @@ ScopeResolver = Callable[[AuthorizedAdmission], CaseScope]
 
 _tools = []
 _request_policy: ContextVar[Any] = ContextVar("mimiciv_request_policy", default=None)
-_note_path: ContextVar[Path | None] = ContextVar("mimiciv_note_path", default=None)
-_ed_path: ContextVar[Path | None] = ContextVar("mimiciv_ed_path", default=None)
+
+
+@dataclass(frozen=True)
+class _ToolData:
+    source: "LocalQueryClient | None"
+    note_path: Path | None
+    ed_path: Path | None
+
 
 BENCHMARK_TOOLS = {
     "retrieve_patient_admission_preliminary_diagnosis": ("get_preliminary_admission_diagnosis", "admission"),
@@ -81,13 +87,13 @@ def _tool(function):
 
 
 def _retrieve_data(function_name, *args):
-    from .database import gcloud_data
+    from .database.data import require_client
     from .benchmark.data import query_observations
 
     context = _request_policy.get()
     if context is None:
         raise ValueError("Clinical retrieval requires a benchmark case scope")
-    get_policy, tool_name = context
+    get_policy, tool_name, data = context
     methods = (
         dict(BENCHMARK_TOOLS[name] for name in STAY_SECTIONS.values())
         if tool_name == STAY_TOOL else dict([BENCHMARK_TOOLS[tool_name]])
@@ -99,7 +105,7 @@ def _retrieve_data(function_name, *args):
     def query(subject_id, hadm_id, start_time=None, end_time=None):
         if function_name == "get_preliminary_admission_diagnosis":
             return pandas.DataFrame()
-        return query_observations(gcloud_data.get_client(), function_name, policy.scope, {
+        return query_observations(require_client(data.source), function_name, policy.scope, {
             "start_time": start_time, "end_time": end_time, "limit": 501,
         })
 
@@ -270,11 +276,11 @@ def _paged_retrieve(
     context = _request_policy.get()
     if context is None:
         raise ValueError("Paged clinical retrieval requires a benchmark case scope")
-    get_policy, tool_name = context
+    get_policy, tool_name, data = context
     expected, resource = BENCHMARK_TOOLS[tool_name]
     if method != expected:
         raise ValueError("Database method does not match the registered benchmark tool")
-    from .database import gcloud_data
+    from .database.data import require_client
     from .benchmark.data import (
         ASSESSMENT_ITEMIDS, URINE_ITEMIDS, VITAL_ITEMIDS, query_admission_history, query_observations,
     )
@@ -293,24 +299,24 @@ def _paged_retrieve(
               itemid=None, stay_id=None, window_start_time=None, window_end_time=None, text_offset=0):
         if method == "get_admission_history":
             return query_admission_history(
-                gcloud_data.get_client(), policy.scope, start_time, end_time, limit + 1, offset,
+                require_client(data.source), policy.scope, start_time, end_time, limit + 1, offset,
             )
         if method == "get_radiology_reports":
             from .database.radiology import RadiologyClient
 
-            return RadiologyClient(_note_path.get()).get_reports(
+            return RadiologyClient(data.note_path).get_reports(
                 subject_id, hadm_id, start_time, end_time, limit, offset=offset, lookahead=True,
                 available_time=query_available_time,
             )
         if method in ("get_ed_triage", "get_ed_vitals"):
             from .database.ed import EDClient
 
-            return EDClient(_ed_path.get()).get_observations(
+            return EDClient(data.ed_path).get_observations(
                 method, subject_id, hadm_id, start_time, end_time,
                 encounter_start_time=policy.scope.evidence_start_time.isoformat(sep=" "),
                 admittime=policy.scope.admittime.isoformat(sep=" "), limit=limit + 1, offset=offset,
             )
-        return query_observations(gcloud_data.get_client(), method, policy.scope, {
+        return query_observations(require_client(data.source), method, policy.scope, {
             "start_time": start_time, "end_time": end_time, "limit": limit + 1,
             "offset": offset, "itemid": itemid, "stay_id": stay_id,
             "available_time": query_available_time,
@@ -673,11 +679,14 @@ def create_server(
     source, tools = _resolve_tool_data(
         local_data_path, local_note_path, local_ed_path, validate_data=validate_data,
     )
+    data = _ToolData(
+        source, Path(local_note_path) if local_note_path is not None else None,
+        Path(local_ed_path) if local_ed_path is not None else None,
+    )
     server = FastMCP("mimiciv-database-mcp")
     for tool in tools:
-        scoped_tool = _scoped_tool(tool, cutoff_hours, scope_resolver, trace_sink)
-        local_tool = _with_tool_data(scoped_tool, source, local_note_path, local_ed_path)
-        server.tool()(_authorized_tool(local_tool, access_policy))
+        scoped_tool = _scoped_tool(tool, data, cutoff_hours, scope_resolver, trace_sink)
+        server.tool()(_authorized_tool(scoped_tool, access_policy))
     return server
 
 
@@ -702,29 +711,6 @@ def _resolve_tool_data(
     return LocalQueryClient(local_data_path), _tools
 
 
-def _with_tool_data(
-    function,
-    source: "LocalQueryClient | None",
-    note_path: str | Path | None,
-    ed_path: str | Path | None,
-):
-    from .database import gcloud_data
-
-    @wraps(function)
-    def local(*args, **kwargs):
-        with ExitStack() as context:
-            if ed_path is not None:
-                context.callback(_ed_path.reset, _ed_path.set(Path(ed_path)))
-            if note_path is not None:
-                context.callback(_note_path.reset, _note_path.set(Path(note_path)))
-            if source is not None:
-                client = gcloud_data.query_client
-                context.callback(client.reset, client.set(source))
-            return function(*args, **kwargs)
-
-    return local
-
-
 def _authorized_tool(function, access_policy):
     from fastmcp.server import dependencies
 
@@ -742,7 +728,7 @@ def _authorized_tool(function, access_policy):
     return authorized
 
 
-def _scoped_tool(function, cutoff_hours, scope_resolver, trace_sink):
+def _scoped_tool(function, data: _ToolData, cutoff_hours, scope_resolver, trace_sink):
     from .benchmark.scope import admission_scope
     from .benchmark.tools import BenchmarkPolicy
 
@@ -757,12 +743,12 @@ def _scoped_tool(function, cutoff_hours, scope_resolver, trace_sink):
             arguments = tool_signature.bind(*args, **kwargs).arguments
             subject_id, hadm_id = arguments["subject_id"], arguments["hadm_id"]
             if scope_resolver is None:
-                scope = admission_scope(subject_id, hadm_id, cutoff_hours, resource)
+                scope = admission_scope(data.source, subject_id, hadm_id, cutoff_hours, resource)
             else:
                 scope = scope_resolver(AuthorizedAdmission(subject_id=subject_id, hadm_id=hadm_id))
             return BenchmarkPolicy(scope, trace_sink)
 
-        token = _request_policy.set((get_policy, function.__name__))
+        token = _request_policy.set((get_policy, function.__name__, data))
         try:
             return function(*args, **kwargs)
         finally:
@@ -819,7 +805,7 @@ def main(argv=None):
         parser.error(str(exc))
     logging.info("Starting MIMIC-IV MCP benchmark server")
     host = args.host or "127.0.0.1"
-    instance.run(transport="streamable-http", host=host, port=args.port)
+    instance.run(transport="streamable-http", host=host, port=args.port, stateless_http=True)
     return 0
 
 
