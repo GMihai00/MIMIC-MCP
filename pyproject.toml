@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mimic-mcp"
+version = "0.1.0"
+description = "Local MIMIC-IV, Note and ED retrieval over MCP."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb>=1.4.3,<2",
+    "fastmcp>=3.4.10,<3.5",
+    "numpy>=1.26,<3",
+    "pandas>=2.3,<4",
+    "pydantic>=2.12,<3",
+    "python-dotenv>=1.2.1,<2",
+]
+
+[project.scripts]
+mimic-mcp = "mimic_mcp.server:main"
+mimic-mcp-prepare = "mimic_mcp.database.local_data:main"
+mimic-mcp-prepare-note = "mimic_mcp.database.radiology:main"
+mimic-mcp-prepare-ed = "mimic_mcp.database.ed:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

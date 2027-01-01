@@ -1,0 +1,50 @@
+{
+  "version": "2.0.0",
+  "inputs": [
+    {
+      "id": "mimicCases",
+      "type": "promptString",
+      "description": "Path to benchmark case JSONL or cohort directory"
+    },
+    {
+      "id": "mimicDataPath",
+      "type": "promptString",
+      "description": "MIMIC-IV root containing hosp/ and/or icu/; leave empty if unavailable",
+      "default": ""
+    },
+    {
+      "id": "mimicNotePath",
+      "type": "promptString",
+      "description": "Prepared MIMIC-IV-Note note/ directory; leave empty if unavailable",
+      "default": ""
+    },
+    {
+      "id": "mimicEdPath",
+      "type": "promptString",
+      "description": "Prepared MIMIC-IV-ED root, 2.2/ or ed/; leave empty if unavailable",
+      "default": ""
+    }
+  ],
+  "tasks": [
+    {
+      "label": "Start MIMIC MCP (HTTP)",
+      "type": "process",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": ["-m", "mimic_mcp", "--host", "127.0.0.1", "--cases", "${input:mimicCases}"],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "MIMIC_LOCAL_DATA_PATH": "${input:mimicDataPath}",
+          "MIMIC_LOCAL_NOTE_PATH": "${input:mimicNotePath}",
+          "MIMIC_LOCAL_ED_PATH": "${input:mimicEdPath}"
+        }
+      },
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      }
+    }
+  ]
+}
